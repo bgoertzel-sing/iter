@@ -122,8 +122,10 @@ _llm_call_semaphore = threading.BoundedSemaphore(ITER_MAX_CONCURRENT_LLM_CALLS)
 # is ever read from the provider's prompt cache: on 2026-12-02 each ProtomegaTron step rewrote ~66k tokens to
 # the cache and read ~6k. Within a session the earlier turns are the session's own, so they are read from the
 # cache. A session ends at a new request, after ITER_GATEWAY_SESSION_MAX_CALLS calls, when the history no
-# longer matches what the session holds (a cut, a rewrite), after a failed call, and when a call is promoted to
-# a background branch (branches stay stateless). Off (0, the default) = the old full-context call.
+# longer matches what the session holds (a cut, a rewrite), and after a failed call. A call promoted to a
+# background branch hands its session to the branch, which carries on in it (sending only what it added since
+# its last call) until the branch ends or a call of its own fails; on 2026-12-03 almost every step of both
+# bots ran in branches, so stateless branches left the cache unused. Off (0, the default) = the old call.
 ITER_GATEWAY_SESSION = os.getenv("ITER_GATEWAY_SESSION", "0") == "1"
 ITER_GATEWAY_SESSION_MAX_CALLS = _env_int("ITER_GATEWAY_SESSION_MAX_CALLS", 80, 1)
 _gateway_session = {"key": None, "held": 0, "calls": 0, "last": None}
@@ -1219,6 +1221,8 @@ def _bg_branch_mini_loop(branch_id, branch_client, branch_messages, initial_resp
                            if KEEP_REASONING_IN_EPISODE or key not in ("reasoning", "reasoning_details", "reasoning_content")}
         _merge_queue.put({**assistant_entry, "branch": branch_id})
         branch_messages.append(assistant_entry)
+        if result_container.get("gateway"):  # GATEWAY_SESSION: the session holds this reply already
+            result_container["gateway"]["held"] = len(branch_messages)
         if not message.tool_calls:
             # B7: a text-only ending of an unanswered request is delivered, not dropped.
             if not guard.answered and not result_container.get("abandoned"):
@@ -1284,13 +1288,18 @@ def _bg_branch_mini_loop(branch_id, branch_client, branch_messages, initial_resp
         _trim_branch_messages(branch_messages)
         view = sibling_view(branch_id)
         call_messages = branch_messages + ([{"role": "user", "content": view}] if view else [])
+        gw, body = result_container.get("gateway"), {"enable_thinking": True}
+        if gw and call_messages and call_messages[0].get("role") == "system":  # GATEWAY_SESSION
+            call_messages = [call_messages[0]] + call_messages[gw["held"]:]
+            body["user"] = gw["key"]
         call_started = time.time()
         try:
             response = _bg_llm_create(
                 branch_client, result_container, model=MODEL, messages=call_messages, tools=tools,
-                tool_choice="required", max_tokens=MAX_TOKENS, extra_body={"enable_thinking": True},
+                tool_choice="required", max_tokens=MAX_TOKENS, extra_body=body,
             )
         except Exception as error:
+            result_container.pop("gateway", None)  # GATEWAY_SESSION: the session may hold a half turn
             print(f"LLM_CALL_SECONDS {time.time() - call_started:.1f} outcome=error branch_id={branch_id}")
             _branch_error(branch_id, result_container, error)
             return
@@ -1355,7 +1364,8 @@ def _join_or_promote_early(thread):
 # END PROMOTE_WHEN_WAITING
 
 
-def threaded_llm_call(llm_client, model, messages, tools, tool_choice, max_tokens, extra_body, full_messages=None):
+def threaded_llm_call(llm_client, model, messages, tools, tool_choice, max_tokens, extra_body, full_messages=None,
+                      gateway_key=None):
     """Model call with promotion deadline ITER_PROMOTE_SECONDS.
 
     Done in time -> (response, None), exactly like a direct call. Still running -> promoted
@@ -1397,6 +1407,8 @@ def threaded_llm_call(llm_client, model, messages, tools, tool_choice, max_token
                 if fg_guard is not None and hasattr(fg_guard, "fork"):
                     result_container["step_guard"] = fg_guard.fork()
                 bg_messages = copy.deepcopy(full_messages if full_messages is not None else messages)  # GATEWAY_SESSION
+                if gateway_key:  # the session holds all of bg_messages once this call answers: the branch carries on in it
+                    result_container["gateway"] = {"key": gateway_key, "held": len(bg_messages)}
                 bg_client = openai.OpenAI(
                     api_key=API_KEY, base_url=BASE_URL,
                     timeout=LLM_TIMEOUT, max_retries=0,
@@ -2146,7 +2158,8 @@ while True:
             try:
                 if ITER_CONCURRENCY_ENABLED:  # CONCURRENCY_PORT: promote a call still running after T
                     _foreground_step_guard = _foreground_guard_snapshot(bool(event_append))
-                    response, _branch = threaded_llm_call(client, MODEL, send_messages, request_tools, "required", MAX_TOKENS, _gw_body, full_messages=request_messages)
+                    response, _branch = threaded_llm_call(client, MODEL, send_messages, request_tools, "required", MAX_TOKENS, _gw_body,
+                                                          full_messages=request_messages, gateway_key=_gw_key)
                 else:
                     with _long_step_heartbeat():  # LONG_STEP (2)
                         response = client.chat.completions.create(model=MODEL, messages=send_messages, tools=request_tools, tool_choice="required", max_tokens=MAX_TOKENS, extra_body=_gw_body, extra_headers=route_headers(_route_fg_key))  # HIVE_ROUTE
@@ -2166,7 +2179,7 @@ while True:
                         raise ProviderStop(None, None) from _llm_error
                 raise
             if response is None:
-                gateway_session_end("promoted")  # GATEWAY_SESSION: the branch carries on statelessly
+                gateway_session_end("promoted")  # GATEWAY_SESSION: the branch carries on in it; the foreground starts anew
                 print(f"LLM_CALL_SECONDS {time.time() - _llm_started:.1f} outcome=promoted")
                 _agent_errors, _long_step_pending = 0, False
                 _promoted = True
