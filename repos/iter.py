@@ -27,8 +27,10 @@ KEEP_REASONING_IN_EPISODE = True
 PRINT_CALLS = False
 MAX_TOOL_CALLS = 10
 MAX_TOOL_OUTPUT_CHARS = 5000
-MAX_EXPERIENCE_SIZE = 100   #20 percent
-RETAIN_EXPERIENCE_SIZE = 80 #jumps
+MAX_EXPERIENCE_SIZE = int(os.getenv("MAX_EXPERIENCE_SIZE", "100"))
+# Upstream (patham9/iter) keeps 30 at a cut; this fork kept 80, so the history was cut every 20 messages
+# and every cut rewrites the whole prompt prefix (no prompt-cache reuse across it). 2026-12-03: upstream's 30.
+RETAIN_EXPERIENCE_SIZE = int(os.getenv("RETAIN_EXPERIENCE_SIZE", "30"))
 ALARM_MAX_LATE_SECONDS = 6 * 3600  # a reminder later than this is expired, not sent
 ALARM_CHECK_INTERVAL = 5
 DUPLICATE_WINDOW_SECONDS = 120  # only a repeat this soon counts as a double delivery
@@ -111,6 +113,71 @@ def _max_concurrent_llm_calls(raw=None):
 
 ITER_MAX_CONCURRENT_LLM_CALLS = _max_concurrent_llm_calls()
 _llm_call_semaphore = threading.BoundedSemaphore(ITER_MAX_CONCURRENT_LLM_CALLS)
+
+# GATEWAY_SESSION (2026-12-03, proto-hive): with ITER_GATEWAY_SESSION=1, the foreground keeps one OpenClaw
+# gateway session per request and sends only what is new since its last call (the system message, then the
+# messages after the ones the session already holds), with the session named in the request's `user` field.
+# Why: the gateway's /v1/chat/completions is an agent endpoint. Without a session it starts a new one for
+# every call and flattens the whole message list into one text block, so nothing past its own system prompt
+# is ever read from the provider's prompt cache: on 2026-12-02 each ProtomegaTron step rewrote ~66k tokens to
+# the cache and read ~6k. Within a session the earlier turns are the session's own, so they are read from the
+# cache. A session ends at a new request, after ITER_GATEWAY_SESSION_MAX_CALLS calls, when the history no
+# longer matches what the session holds (a cut, a rewrite), after a failed call, and when a call is promoted to
+# a background branch (branches stay stateless). Off (0, the default) = the old full-context call.
+ITER_GATEWAY_SESSION = os.getenv("ITER_GATEWAY_SESSION", "0") == "1"
+ITER_GATEWAY_SESSION_MAX_CALLS = _env_int("ITER_GATEWAY_SESSION_MAX_CALLS", 80, 1)
+_gateway_session = {"key": None, "held": 0, "calls": 0, "last": None}
+
+
+def _gateway_fingerprint(message):
+    return hashlib.sha256(json.dumps(message, sort_keys=True, default=str).encode("utf-8", errors="replace")).hexdigest()
+
+
+def gateway_session_end(reason):
+    """Forget the foreground's gateway session; the next call starts a new one with the full context."""
+    if _gateway_session["key"]:
+        print(f"GATEWAY_SESSION_END key={_gateway_session['key']} calls={_gateway_session['calls']} reason={reason}")
+    _gateway_session.update(key=None, held=0, calls=0, last=None)
+
+
+def gateway_session_request(request_messages, history):
+    """(messages to send, session key or None) for a foreground call. request_messages is
+    [system] + history + this call's extra messages, after the transformations."""
+    if not ITER_GATEWAY_SESSION or not request_messages or request_messages[0].get("role") != "system":
+        return request_messages, None
+    s = _gateway_session
+    held = s["held"]
+    if s["key"]:
+        why = None
+        if s["calls"] >= ITER_GATEWAY_SESSION_MAX_CALLS:
+            why = "max calls"
+        elif held > len(history) or (held and _gateway_fingerprint(history[held - 1]) != s["last"]):
+            why = "history changed"   # cut, or the last message the session holds isn't where it was
+        if why is None:
+            return [request_messages[0]] + request_messages[1 + held:], s["key"]
+        gateway_session_end(why)
+    s.update(key=f"iter-{SESSION_ID[:8]}-{uuid.uuid4().hex[:12]}", held=0, calls=0, last=None)
+    return request_messages, s["key"]
+
+
+def _gateway_hold(history, held):
+    _gateway_session["held"] = held
+    _gateway_session["last"] = _gateway_fingerprint(history[held - 1]) if held else None
+
+
+def gateway_session_answered(history, history_len):
+    """A foreground call in the session succeeded: it holds the first history_len history messages (and
+    the turns this call added, which the history doesn't keep). An older message rewritten later (the
+    tool-output clean-up) doesn't matter: the session keeps its own copy."""
+    if _gateway_session["key"]:
+        _gateway_hold(history, history_len)
+        _gateway_session["calls"] += 1
+
+
+def gateway_session_kept_reply(history):
+    """The foreground kept the call's assistant message (now history[-1]): the session holds it already."""
+    if _gateway_session["key"]:
+        _gateway_hold(history, _gateway_session["held"] + 1)
 
 
 def _capped_llm_create(llm_client, **kwargs):
@@ -1288,7 +1355,7 @@ def _join_or_promote_early(thread):
 # END PROMOTE_WHEN_WAITING
 
 
-def threaded_llm_call(llm_client, model, messages, tools, tool_choice, max_tokens, extra_body):
+def threaded_llm_call(llm_client, model, messages, tools, tool_choice, max_tokens, extra_body, full_messages=None):
     """Model call with promotion deadline ITER_PROMOTE_SECONDS.
 
     Done in time -> (response, None), exactly like a direct call. Still running -> promoted
@@ -1329,7 +1396,7 @@ def threaded_llm_call(llm_client, model, messages, tools, tool_choice, max_token
                 fg_guard = globals().get("_foreground_step_guard")
                 if fg_guard is not None and hasattr(fg_guard, "fork"):
                     result_container["step_guard"] = fg_guard.fork()
-                bg_messages = copy.deepcopy(messages)
+                bg_messages = copy.deepcopy(full_messages if full_messages is not None else messages)  # GATEWAY_SESSION
                 bg_client = openai.OpenAI(
                     api_key=API_KEY, base_url=BASE_URL,
                     timeout=LLM_TIMEOUT, max_retries=0,
@@ -2012,6 +2079,7 @@ while True:
                     "do not repeat work already done.]\n" + event_append)
                 paused_at_limit = False
             print("IN FROM CHANNEL " + event_append)
+            gateway_session_end("new request")  # GATEWAY_SESSION: one gateway session per request
             current_event_message = {"role": "user", "content": "Step " + get_current_time() + ": " + event_append}
             experience += [current_event_message]
             save_experience(experience)
@@ -2070,16 +2138,20 @@ while True:
                 foreground_view = sibling_view(None)  # after the transformations: never logged as user input
                 if foreground_view:
                     request_messages = request_messages + [{"role": "user", "content": foreground_view}]
-            print("BEFORE LLM")
+            send_messages, _gw_key = gateway_session_request(request_messages, experience)  # GATEWAY_SESSION
+            _gw_history_len = len(experience)
+            _gw_body = {"enable_thinking": True, **({"user": _gw_key} if _gw_key else {})}
+            print("BEFORE LLM" + (f" GATEWAY_SESSION key={_gw_key} sending={len(send_messages)}/{len(request_messages)}" if _gw_key else ""))
             _llm_started = time.time()
             try:
                 if ITER_CONCURRENCY_ENABLED:  # CONCURRENCY_PORT: promote a call still running after T
                     _foreground_step_guard = _foreground_guard_snapshot(bool(event_append))
-                    response, _branch = threaded_llm_call(client, MODEL, request_messages, request_tools, "required", MAX_TOKENS, {"enable_thinking": True})
+                    response, _branch = threaded_llm_call(client, MODEL, send_messages, request_tools, "required", MAX_TOKENS, _gw_body, full_messages=request_messages)
                 else:
                     with _long_step_heartbeat():  # LONG_STEP (2)
-                        response = client.chat.completions.create(model=MODEL, messages=request_messages, tools=request_tools, tool_choice="required", max_tokens=MAX_TOKENS, extra_body={ "enable_thinking": True}, extra_headers=route_headers(_route_fg_key))  # HIVE_ROUTE
+                        response = client.chat.completions.create(model=MODEL, messages=send_messages, tools=request_tools, tool_choice="required", max_tokens=MAX_TOKENS, extra_body=_gw_body, extra_headers=route_headers(_route_fg_key))  # HIVE_ROUTE
             except Exception as _llm_error:
+                gateway_session_end("call failed")  # GATEWAY_SESSION: it may hold a half turn
                 _llm_elapsed = time.time() - _llm_started
                 print(f"LLM_CALL_SECONDS {_llm_elapsed:.1f} outcome=error")
                 _verdict = route_failure(_route_fg_key, _llm_error, _llm_elapsed, _fg_retries)  # FAILURE_CLIENT
@@ -2094,11 +2166,13 @@ while True:
                         raise ProviderStop(None, None) from _llm_error
                 raise
             if response is None:
+                gateway_session_end("promoted")  # GATEWAY_SESSION: the branch carries on statelessly
                 print(f"LLM_CALL_SECONDS {time.time() - _llm_started:.1f} outcome=promoted")
                 _agent_errors, _long_step_pending = 0, False
                 _promoted = True
                 break
             print(f"LLM_CALL_SECONDS {time.time() - _llm_started:.1f} outcome=ok")
+            gateway_session_answered(experience, _gw_history_len)  # GATEWAY_SESSION
             note_served(response)  # HIVE_MODEL
             route_served(_route_fg_key, response)  # HIVE_ROUTE
             _agent_errors, _long_step_pending = 0, False
@@ -2137,6 +2211,7 @@ while True:
             continue
         print(f"RESPONSE {response}\nFINISH_REASON {response.choices[0].finish_reason}\nUSAGE {response.usage}")
         experience += [{key: value for key, value in message.model_dump(exclude_none=True).items() if KEEP_REASONING_IN_EPISODE or key not in ("reasoning", "reasoning_details", "reasoning_content")}]
+        gateway_session_kept_reply(experience)  # GATEWAY_SESSION
         tool_outputs = []
         step_results = []
         sent_this_step = False
