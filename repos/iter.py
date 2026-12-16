@@ -188,9 +188,74 @@ def _capped_llm_create(llm_client, **kwargs):
         raise Exception(f"LLM concurrency cap: no slot free within {LLM_TIMEOUT}s "
                         f"(ITER_MAX_CONCURRENT_LLM_CALLS={ITER_MAX_CONCURRENT_LLM_CALLS})")
     try:
-        return llm_client.chat.completions.create(**kwargs)
+        response = llm_client.chat.completions.create(**kwargs)
+        record_usage(response)
+        return response
     finally:
         _llm_call_semaphore.release()
+
+
+# USAGE_LOG (2026-12-16, proto-hive): every model call's token usage, one JSON line per call, appended to
+# ITER_USAGE_LOG (default .runtime/usage.jsonl beside this file): {"at": unix time, "model": the served model,
+# "input", "output", "cache_read", "cache_write", "total"} (fields the response doesn't give are left out).
+# Why: the hive puts what a task cost on its record, and the bot's model calls carry no task; the hive's
+# channel reads this file and counts the calls made while the bot worked on a task. The file is moved to
+# usage.jsonl.1 past ITER_USAGE_LOG_MAX_BYTES (20 MB; one older file is kept). Never fails a call.
+ITER_USAGE_LOG = os.getenv("ITER_USAGE_LOG") or str(Path(__file__).resolve().parent / ".runtime" / "usage.jsonl")
+ITER_USAGE_LOG_MAX_BYTES = _env_int("ITER_USAGE_LOG_MAX_BYTES", 20_000_000, 1)
+_usage_lock = threading.Lock()
+
+
+def usage_row(response, at=None):
+    """One call's usage line from a chat-completions response, or None when it carries no usage."""
+    u = getattr(response, "usage", None)
+    if u is None:
+        return None
+    def num(obj, name):
+        v = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
+    details = u.get("prompt_tokens_details") if isinstance(u, dict) else getattr(u, "prompt_tokens_details", None)
+    row = {"at": round(time.time() if at is None else at, 3)}
+    served = getattr(response, "served_model", None) or getattr(response, "model", None)
+    if isinstance(served, str) and served.strip():
+        row["model"] = served.strip()[:100]
+    inp, out, total = num(u, "input_tokens"), num(u, "completion_tokens"), num(u, "total_tokens")
+    read = num(u, "cache_read_input_tokens")
+    write = num(u, "cache_creation_input_tokens")
+    if read is None and details is not None:
+        read = num(details, "cached_tokens")
+    if write is None and details is not None:
+        write = num(details, "cache_write_tokens")
+    if inp is None:                                  # OpenAI-style: prompt_tokens includes the cache reads and writes
+        prompt = num(u, "prompt_tokens")
+        if prompt is not None:
+            inp = max(0, prompt - (read or 0) - (write or 0))
+    for k, v in (("input", inp), ("output", out), ("cache_read", read), ("cache_write", write)):
+        if v is not None:
+            row[k] = v
+    parts = sum(row.get(k, 0) for k in ("input", "output", "cache_read", "cache_write"))
+    row["total"] = max(parts, total or 0)
+    return row if row["total"] else None
+
+
+def record_usage(response):
+    """Append this call's usage to ITER_USAGE_LOG (USAGE_LOG). Never raises."""
+    try:
+        row = usage_row(response)
+        if not row:
+            return
+        path = Path(ITER_USAGE_LOG)
+        with _usage_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if path.stat().st_size > ITER_USAGE_LOG_MAX_BYTES:
+                    os.replace(path, str(path) + ".1")
+            except FileNotFoundError:
+                pass
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+    except Exception as e:
+        print(f"USAGE_LOG write failed: {e}")
 
 
 BG_INFLIGHT_LIMIT = 2 * LLM_TIMEOUT + 60  # slot wait + client timeout + grace (660 s at LLM_TIMEOUT=300)
@@ -2309,6 +2374,7 @@ while True:
                 else:
                     with _long_step_heartbeat():  # LONG_STEP (2)
                         response = client.chat.completions.create(model=MODEL, messages=send_messages, tools=request_tools, tool_choice="required", max_tokens=MAX_TOKENS, extra_body=_gw_body, extra_headers=route_headers(_route_fg_key))  # HIVE_ROUTE
+                        record_usage(response)  # USAGE_LOG
             except Exception as _llm_error:
                 gateway_session_end("call failed")  # GATEWAY_SESSION: it may hold a half turn
                 _llm_elapsed = time.time() - _llm_started
