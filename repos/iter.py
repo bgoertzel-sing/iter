@@ -15,6 +15,7 @@ import importlib.util
 import signal
 import subprocess
 import tempfile
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -142,10 +143,10 @@ def gateway_session_end(reason):
     _gateway_session.update(key=None, held=0, calls=0, last=None)
 
 
-def gateway_session_request(request_messages, history):
+def gateway_session_request(request_messages, history, *, model_only=False):
     """(messages to send, session key or None) for a foreground call. request_messages is
     [system] + history + this call's extra messages, after the transformations."""
-    if not ITER_GATEWAY_SESSION or not request_messages or request_messages[0].get("role") != "system":
+    if model_only or not ITER_GATEWAY_SESSION or not request_messages or request_messages[0].get("role") != "system":
         return request_messages, None
     s = _gateway_session
     held = s["held"]
@@ -160,6 +161,20 @@ def gateway_session_request(request_messages, history):
         gateway_session_end(why)
     s.update(key=f"iter-{SESSION_ID[:8]}-{uuid.uuid4().hex[:12]}", held=0, calls=0, last=None)
     return request_messages, s["key"]
+
+
+def inference_messages(messages, stable_instructions):
+    """Split Iter's unchanged instruction prefix after transformations run."""
+    first = messages[0] if messages else {}
+    instructions = first.get("content")
+    prefix = stable_instructions + "\n\n"
+    if first.get("role") != "system" or not isinstance(instructions, str) or not instructions.startswith(prefix):
+        return messages
+    return [
+        {"role": "system", "content": stable_instructions},
+        {"role": "system", "content": instructions[len(prefix):]},
+        *messages[1:],
+    ]
 
 
 def _gateway_hold(history, held):
@@ -528,6 +543,8 @@ def attach_turn_pdf_full_text(request_messages):
 
 MODEL = os.getenv("LLM_MODEL", "mlx-community/gemma-4-26b-a4b-it-4bit")
 BASE_URL = os.getenv("BASE_URL", "http://192.168.64.1:2277/v1")
+ITER_MODEL_ONLY = urllib.parse.urlsplit(BASE_URL).path.rstrip("/").endswith("/iter/v1")
+
 API_KEY = os.getenv("AI_API_KEY", "dummy")
 
 def served_model_tag(response):
@@ -2058,6 +2075,14 @@ def route_served(request, response):
     """Record the model that served a call made for this request (the gateway's served_model)."""
     try:
         served = getattr(response, "served_model", None)
+        usage = getattr(response, "usage", None)
+        if ITER_MODEL_ONLY and usage is not None:
+            _route_note("inference_usage", request=_route_key(request) if request is not None else None,
+                        completion_id=response.id, model=served, prompt_tokens=usage.prompt_tokens,
+                        output_tokens=usage.completion_tokens,
+                        cache_read=getattr(usage, "cache_read_input_tokens", None),
+                        cache_write=getattr(usage, "cache_creation_input_tokens", None),
+                        uncached_input=getattr(usage, "input_tokens", None))
         with _route_lock:
             episode = _route_episodes.get(_route_key(request)) if request is not None else None
             if episode is None:
@@ -2351,7 +2376,10 @@ while True:
                 temporary_message += [{"role": "user", "content": f"[MEMORY FOLDER TOTAL CHARACTER CAPACITY BY FILES NOT BEGINNING WITH _ EXCEEDED BY {DIFF} CHARS. FIX THIS FIRST.]"}]
             if ITER_CONCURRENCY_ENABLED and drain_merge_queue():  # (b) branch results this call should see
                 history_checkpoint = len(experience)  # a failed call's roll-back keeps merged branch entries
-            request_messages = [{"role": "system", "content": "prompt.txt:\n" + open("prompt.txt", encoding="utf-8", errors="replace").read().strip() + "\n\n./transformations/:\n" + TRANSFORMATIONS + "\n\n" + MEMORY}] + experience + temporary_message
+            stable_instructions = "prompt.txt:\n" + Path("prompt.txt").read_text(
+                encoding="utf-8", errors="replace").strip()
+            stable_instructions += "\n\n./transformations/:\n" + TRANSFORMATIONS
+            request_messages = [{"role": "system", "content": stable_instructions + "\n\n" + MEMORY}] + experience + temporary_message
             request_messages, request_tools, transformation_error = apply_transformation(request_messages, TOOLS)
             if transformation_error:
                 request_messages += [{"role": "user", "content": transformation_error}]
@@ -2361,7 +2389,10 @@ while True:
                 foreground_view = sibling_view(None)  # after the transformations: never logged as user input
                 if foreground_view:
                     request_messages = request_messages + [{"role": "user", "content": foreground_view}]
-            send_messages, _gw_key = gateway_session_request(request_messages, experience)  # GATEWAY_SESSION
+            if ITER_MODEL_ONLY:
+                request_messages = inference_messages(request_messages, stable_instructions)
+            send_messages, _gw_key = gateway_session_request(
+                request_messages, experience, model_only=ITER_MODEL_ONLY)
             _gw_history_len = len(experience)
             _gw_body = {"enable_thinking": True, **({"user": _gw_key} if _gw_key else {})}
             print("BEFORE LLM" + (f" GATEWAY_SESSION key={_gw_key} sending={len(send_messages)}/{len(request_messages)}" if _gw_key else ""))

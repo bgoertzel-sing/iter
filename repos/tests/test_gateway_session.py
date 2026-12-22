@@ -14,7 +14,7 @@ from pathlib import Path
 src = (Path(__file__).resolve().parent.parent / "iter.py").read_text()
 tree = ast.parse(src)
 names = ("_gateway_fingerprint", "_gateway_hold", "gateway_session_end", "gateway_session_request",
-         "gateway_session_answered", "gateway_session_kept_reply")
+         "gateway_session_answered", "gateway_session_kept_reply", "inference_messages")
 wanted = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
 assert len(wanted) == len(names)
 ns = {"os": os, "uuid": uuid, "hashlib": hashlib, "json": json, "SESSION_ID": "0123456789abcdef", "ITER_GATEWAY_SESSION": True,
@@ -68,3 +68,12 @@ msgs, key8 = request([SYS] + changed, changed)
 assert key8 is None and msgs == [SYS] + changed
 print("PASSED: one gateway session per request, only the new messages sent; a new session (full context) at a "
       "new request, a failed or promoted call, a cut or rewritten history, and the call cap; off = the old call")
+
+# Model-only inference always sends its full history, even with the legacy session flag on.
+ns["ITER_GATEWAY_SESSION"] = True
+source = [{"role": "system", "content": "Stable\n\nMutable"}] + history
+full = ns["inference_messages"](source, "Stable")
+assert full[:2] == [{"role": "system", "content": "Stable"}, {"role": "system", "content": "Mutable"}]
+assert full[2:] == history
+assert request(full, history, model_only=True) == (full, None)
+assert ns["inference_messages"](source, "Rewritten by a transformation") is source
